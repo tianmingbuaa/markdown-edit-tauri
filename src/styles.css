@@ -2146,23 +2146,33 @@ kbd {
 
 /* IR code blocks hold both the editable source (`pre.vditor-ir__marker--pre`)
    and a rendered copy (`pre.vditor-ir__preview`) of the same lines. While the
-   block is edited only the source is shown; its preview appears once the block
-   is committed (see the --expand rules below). Height reset keeps the empty
-   collapse guard working on the <pre>. */
+   block is committed vditor collapses the source to zero width/height with
+   hidden overflow and paints only the preview; while it is expanded the source
+   is shown and the preview is hidden (see the --expand rules below). Do not
+   give the collapsed source natural dimensions here — doing so reveals a second
+   copy of the code block next to its preview. Height resets are therefore
+   limited to non-height properties so vditor's zero-height collapse still
+   applies; the empty collapse guard on the <pre> keeps working. */
 .editor-mount .vditor-ir .vditor-ir__node[data-type="code-block"] pre {
-  height: auto;
   min-height: 0;
   margin: 0;
   border-radius: 0;
   box-shadow: none;
 }
 
+/* Chrome reset shared by both copies: flattens the editable source while it is
+   expanded and keeps its collapsed box from painting a border. Never
+   un-collapse it here; vditor owns the width/height of the committed source. */
 .editor-mount .vditor-ir .vditor-ir__node[data-type="code-block"] .vditor-ir__marker--pre {
-  width: auto;
   padding: 0;
-  overflow: visible;
   border: 0;
   background: transparent;
+}
+
+/* The expanded source may exceed the node box; let it paint its own lines. */
+.editor-mount .vditor-ir .vditor-ir__node--expand[data-type="code-block"] .vditor-ir__marker--pre {
+  width: auto;
+  overflow: visible;
 }
 
 /* The rendered copy is a card only while the block is committed. */
