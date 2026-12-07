@@ -81,7 +81,7 @@ pub fn save_note(
     let note = security::resolve_note(root, raw_path)?;
     let metadata = fs::metadata(&note.absolute)
         .map_err(|error| format!("Could not inspect note \"{}\": {error}", note.relative))?;
-    let permissions = metadata.permissions();
+    let permissions = saveable_permissions(&metadata);
     let sealed = crypto::seal(&session.key, &session.vault_id, content.as_bytes())?;
 
     let metadata = replace_file_atomically(&note.absolute, &sealed, permissions)?;
@@ -207,7 +207,7 @@ fn relative_parent(relative: &str) -> String {
 pub(crate) fn replace_file_atomically(
     target: &Path,
     bytes: &[u8],
-    permissions: fs::Permissions,
+    permissions: Option<fs::Permissions>,
 ) -> Result<fs::Metadata, String> {
     let display = target.display();
     let parent = target
@@ -226,7 +226,9 @@ pub(crate) fn replace_file_atomically(
     let write_result = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.flush()?;
-        file.set_permissions(permissions)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
         file.sync_all()?;
         Ok(())
     })();
@@ -250,6 +252,28 @@ pub(crate) fn replace_file_atomically(
 
     fs::metadata(target)
         .map_err(|error| format!("Note \"{display}\" was saved but could not be verified: {error}"))
+}
+
+/// Permissions to apply to the temporary file during a save.
+///
+/// On Unix the note's own mode is copied verbatim so ownership semantics stay
+/// intact. On Windows `Metadata::permissions()` exposes the raw
+/// `dwFileAttributes`, including type flags such as `FILE_ATTRIBUTE_DIRECTORY`;
+/// writing those onto a regular file makes `SetFileInformationByHandle` fail
+/// with `ERROR_INVALID_PARAMETER` (os error 87). Building a custom
+/// `Permissions` value there would need the unstable `windows_permissions_ext`
+/// API, so Windows saves rely on the attributes the OS assigns to the new
+/// temporary file instead.
+pub(crate) fn saveable_permissions(metadata: &fs::Metadata) -> Option<fs::Permissions> {
+    #[cfg(windows)]
+    {
+        let _ = metadata;
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        Some(metadata.permissions())
+    }
 }
 
 /// Explain a failed temporary-file write in terms a user can act on.

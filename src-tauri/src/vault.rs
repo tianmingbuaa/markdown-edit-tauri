@@ -334,21 +334,24 @@ fn write_metadata(root: &Path, metadata: &VaultMetadata) -> Result<(), String> {
         .map_err(|error| format!("Could not write the library marker: {error}"))
 }
 
-/// Marker permissions: private on Unix, inherited from the existing marker or
-/// the library folder elsewhere.
-fn marker_permissions(root: &Path, marker: &Path) -> Result<fs::Permissions, String> {
+/// Marker permissions: private on Unix; on other platforms the OS defaults of
+/// the newly created marker file are kept.
+///
+/// Never derive permissions from the *library folder*: on Windows that metadata
+/// carries `FILE_ATTRIBUTE_DIRECTORY`, and writing it onto a regular file makes
+/// `SetFileInformationByHandle` fail with `ERROR_INVALID_PARAMETER`
+/// (os error 87).
+fn marker_permissions(root: &Path, marker: &Path) -> Result<Option<fs::Permissions>, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = (root, marker);
-        Ok(fs::Permissions::from_mode(0o600))
+        Ok(Some(fs::Permissions::from_mode(0o600)))
     }
     #[cfg(not(unix))]
     {
-        let metadata = fs::metadata(marker)
-            .or_else(|_| fs::metadata(root))
-            .map_err(|error| format!("Could not read library permissions: {error}"))?;
-        Ok(metadata.permissions())
+        let _ = (root, marker);
+        Ok(None)
     }
 }
 
@@ -370,9 +373,9 @@ fn migrate_notes(root: &Path, session: &VaultSession, entries: &[NoteEntry]) -> 
 
         let bytes = fs::read(&note.absolute)
             .map_err(|error| format!("Could not read note \"{}\": {error}", entry.path))?;
-        let permissions = fs::metadata(&note.absolute)
-            .map_err(|error| format!("Could not inspect note \"{}\": {error}", entry.path))?
-            .permissions();
+        let note_metadata = fs::metadata(&note.absolute)
+            .map_err(|error| format!("Could not inspect note \"{}\": {error}", entry.path))?;
+        let permissions = notes::saveable_permissions(&note_metadata);
         // Seal before touching disk: the atomic writer only ever sees
         // ciphertext, never the plaintext temp file the old format would leak.
         let sealed = crypto::seal(&session.key, &session.vault_id, &bytes)?;
@@ -459,6 +462,34 @@ mod tests {
         assert_eq!(inspect(dir.path()).unwrap().kind, VaultKind::Ready);
         assert_eq!(inspect(dir.path()).unwrap().note_count, 0);
         assert!(opened.scan.notes.is_empty());
+    }
+
+    #[test]
+    fn marker_permissions_never_come_from_the_library_folder() {
+        // Regression for os error 87 on Windows: deriving the marker's
+        // permissions from the folder carried `FILE_ATTRIBUTE_DIRECTORY` onto a
+        // regular file, which `SetFileInformationByHandle` rejects. The folder
+        // must never be the source, and a missing marker must not fail.
+        let dir = TestDir::new("vault-marker-perms");
+        let marker = dir.path().join(MARKER_FILE);
+
+        let fresh = marker_permissions(dir.path(), &marker).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fresh.unwrap().mode() & 0o777, 0o600);
+        }
+        #[cfg(not(unix))]
+        {
+            // Nothing is applied on Windows, so the OS assigns file attributes.
+            assert!(fresh.is_none());
+        }
+
+        // Creating a library in a folder whose mode is unusual still works.
+        dir.write("note.md", "alpha");
+        create(dir.path(), pw("pw")).unwrap();
+        assert!(marker.is_file());
+        assert!(inspect(dir.path()).unwrap().kind == VaultKind::Ready);
     }
 
     /// Windows enumerators hand out verbatim roots such as `\\?\D:\test`. Creating
