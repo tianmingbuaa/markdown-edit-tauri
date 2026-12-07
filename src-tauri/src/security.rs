@@ -171,7 +171,10 @@ pub fn resolve_parent_dir(root: &Path, raw: &str) -> Result<ResolvedDirectory, S
     } else {
         root.join(&relative)
     };
-    let absolute = fs::canonicalize(&candidate).map_err(|_| {
+    // Canonicalize with the same verbatim-prefix handling the root uses: a raw
+    // `fs::canonicalize` returns `\\?\D:\test`, which can never satisfy
+    // `starts_with(&root)` where the root is the ordinary `D:\test`.
+    let absolute = canonicalize(&candidate).map_err(|_| {
         format!(
             "Folder {} does not exist in the active workspace.",
             describe_folder(&relative)
@@ -471,7 +474,9 @@ pub fn resolve_note(root: &Path, raw: &str) -> Result<ResolvedNote, String> {
     let relative = validate_relative_path(raw)?;
     let root = canonical_workspace_root(root)?;
     let candidate = root.join(Path::new(&relative));
-    let absolute = fs::canonicalize(&candidate)
+    // Same normalization as the root, or `starts_with` would compare a verbatim
+    // `\\?\D:\test\note.md` against the ordinary `D:\test` and always fail.
+    let absolute = canonicalize(&candidate)
         .map_err(|_| format!("Note \"{relative}\" does not exist in the active workspace."))?;
 
     if absolute == root || !absolute.starts_with(&root) {
@@ -635,6 +640,45 @@ mod tests {
         assert!(resolve_parent_dir(workspace.path(), "notes/missing").is_err());
         assert!(resolve_parent_dir(workspace.path(), "../outside").is_err());
         assert!(resolve_parent_dir(workspace.path(), ".hidden").is_err());
+    }
+
+    #[test]
+    fn parent_and_note_resolution_agree_with_the_root_form() {
+        // Regression for "Access denied ... path resolves outside the
+        // workspace" when creating notes or folders. Every resolved path must be
+        // produced by the same normalization as the root; a raw
+        // `fs::canonicalize` yields `\\?\D:\test` on Windows and can never be a
+        // descendant of the simplified `D:\test`.
+        let workspace = TestDir::new("security-form");
+        workspace.write("notes/inside.md", "inside");
+
+        let root = canonical_workspace_root(workspace.path()).unwrap();
+
+        // An existing parent must be reported inside the workspace, including
+        // the root itself used by "new note / new folder at top level".
+        for parent in ["", "notes"] {
+            let resolved = resolve_parent_dir(workspace.path(), parent).unwrap();
+            assert!(
+                resolved.absolute.starts_with(&root),
+                "parent {parent:?} resolved to {} which is not under {}",
+                resolved.absolute.display(),
+                root.display()
+            );
+        }
+
+        // The same must hold for notes, which use the sibling resolver.
+        let note = resolve_note(workspace.path(), "notes/inside.md").unwrap();
+        assert!(
+            note.absolute.starts_with(&root),
+            "note resolved to {} which is not under {}",
+            note.absolute.display(),
+            root.display()
+        );
+
+        // A note created at the root joins onto the resolved root, so the forms
+        // must match exactly rather than only by prefix.
+        let fresh = resolve_parent_dir(workspace.path(), "").unwrap();
+        assert_eq!(fresh.absolute, root);
     }
 
     #[cfg(unix)]
