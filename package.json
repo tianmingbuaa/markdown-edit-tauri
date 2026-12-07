@@ -1,7 +1,7 @@
 {
   "name": "mojian",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "scripts": {
     "assets:sync": "node scripts/sync-vditor-assets.mjs",
