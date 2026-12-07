@@ -69,9 +69,14 @@ impl AppState {
 /// Inspect a folder without opening it or requiring its password.
 #[tauri::command]
 async fn inspect_workspace(path: String) -> Result<vault::VaultInspection, String> {
+    // The folder picker is the only source of this path, so report exactly what
+    // arrived when inspection fails: a truncated value here means the path was
+    // damaged before it reached the backend, not that the folder is missing.
+    let raw = path.clone();
     tauri::async_runtime::spawn_blocking(move || vault::inspect(Path::new(&path)))
         .await
         .map_err(|error| format!("Vault inspection failed: {error}"))?
+        .map_err(|error| format!("{error} [received path = {raw:?}]"))
 }
 
 /// Create a new encrypted library from the chosen folder and activate it.

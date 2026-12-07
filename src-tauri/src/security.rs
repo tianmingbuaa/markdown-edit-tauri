@@ -303,6 +303,16 @@ pub fn verify_workspace_dir(path: &Path) -> Result<PathBuf, String> {
         return Err("Workspace path is empty.".to_string());
     }
     let display = path.display();
+    // A folder is chosen through an absolute path. A bare relative name such as
+    // `test` would otherwise resolve against the process working directory, which
+    // silently points at some unrelated folder (or, worse, an attacker-controlled
+    // one) instead of failing loudly.
+    if !path.is_absolute() {
+        return Err(format!(
+            "Workspace path \"{display}\" is not absolute; choose the folder again \
+             from the folder picker."
+        ));
+    }
     let metadata = fs::metadata(path).map_err(|error| {
         format!("Workspace folder \"{display}\" does not exist or cannot be read: {error}")
     })?;
@@ -317,8 +327,10 @@ pub fn verify_workspace_dir(path: &Path) -> Result<PathBuf, String> {
 pub fn canonical_workspace_root(root: &Path) -> Result<PathBuf, String> {
     let canonical = canonicalize(root).map_err(|error| {
         format!(
-            "Workspace folder \"{}\" is not accessible: {error}",
-            root.display()
+            "Workspace folder \"{}\" is not accessible: {error} (absolute={}, exists={})",
+            root.display(),
+            root.is_absolute(),
+            root.exists(),
         )
     })?;
     if !canonical.is_dir() {
@@ -695,6 +707,22 @@ mod tests {
                 "expected note name rejection for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_relative_workspace_paths_instead_of_resolving_them() {
+        // A bare name would resolve against the process CWD. Even when such a
+        // directory exists, it must be refused so the app never opens a folder the
+        // user did not pick.
+        let error = verify_workspace_dir(Path::new("test")).unwrap_err();
+        assert!(error.contains("not absolute"), "{error}");
+
+        let workspace = TestDir::new("relative-guard");
+        // `""` is the other failing shape: it has no path at all.
+        assert!(verify_workspace_dir(Path::new("")).is_err());
+
+        // Absolute paths keep working.
+        verify_workspace_dir(workspace.path()).unwrap();
     }
 
     #[test]

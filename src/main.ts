@@ -2714,6 +2714,8 @@ class MojianApp {
     try {
       inspection = await workspaceApi.inspect(path);
     } catch (error) {
+      // The backend echoes the path it actually received, so a failure here
+      // distinguishes a bad folder from a damaged path hand-off.
       this.showToast({
         kind: "error",
         message: `无法打开这个笔记库：${errorMessage(error)}`,
