@@ -2129,6 +2129,11 @@ kbd {
   background: color-mix(in srgb, var(--ink) 4%, transparent);
 }
 
+/* Card chrome for rendered code blocks only. In IR mode vditor wraps the code
+   block in <pre class="vditor-reset">, so its own `.vditor-ir pre.vditor-reset pre`
+   rule (width/margin) normally wins over this selector; when this selector's
+   specificity ties or beats it, the editable source line collapses into a
+   card and wraps one character per line. Keep the margin-0 override below. */
 .editor-mount .vditor-reset pre {
   margin: 1.4em 0;
   padding: 1.1em 1.25em;
@@ -2137,6 +2142,58 @@ kbd {
   border-radius: 11px;
   background: color-mix(in srgb, var(--ink) 4.5%, var(--surface));
   box-shadow: var(--shadow-xs);
+}
+
+/* IR code blocks hold both the editable source (`pre.vditor-ir__marker--pre`)
+   and a rendered copy (`pre.vditor-ir__preview`) of the same lines. While the
+   block is edited only the source is shown; its preview appears once the block
+   is committed (see the --expand rules below). Height reset keeps the empty
+   collapse guard working on the <pre>. */
+.editor-mount .vditor-ir .vditor-ir__node[data-type="code-block"] pre {
+  height: auto;
+  min-height: 0;
+  margin: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.editor-mount .vditor-ir .vditor-ir__node[data-type="code-block"] .vditor-ir__marker--pre {
+  width: auto;
+  padding: 0;
+  overflow: visible;
+  border: 0;
+  background: transparent;
+}
+
+/* The rendered copy is a card only while the block is committed. */
+.editor-mount .vditor-ir .vditor-ir__node[data-type="code-block"] .vditor-ir__preview {
+  display: block;
+  margin: 1.4em 0;
+  padding: 1.1em 1.25em;
+  overflow-x: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--ink) 4.5%, var(--surface));
+  box-shadow: var(--shadow-xs);
+}
+
+/* `--expand` marks the block that currently has the caret: its source is visible,
+   so its preview would only duplicate the same lines. Vditor also draws its own
+   ``` fences around the expanded block, which would duplicate the markers, so
+   those are removed as well. The source sits on the surface instead of the
+   translucent marker tint while it is being edited. */
+.editor-mount .vditor-ir .vditor-ir__node--expand[data-type="code-block"] .vditor-ir__preview {
+  display: none;
+}
+
+.editor-mount .vditor-ir .vditor-ir__node--expand[data-type="code-block"]::before,
+.editor-mount .vditor-ir .vditor-ir__node--expand[data-type="code-block"]::after {
+  content: none;
+}
+
+.editor-mount .vditor-ir .vditor-ir__node--expand[data-type="code-block"] .vditor-ir__marker--pre code {
+  background: color-mix(in srgb, var(--ink) 3.5%, transparent);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
 }
 
 .editor-mount .vditor-reset pre code {
@@ -2151,6 +2208,10 @@ kbd {
 [data-theme="dark"] .editor-mount .vditor-reset pre {
   background: #1b1916;
   border-color: var(--line);
+}
+
+[data-theme="dark"] .editor-mount .vditor-ir .vditor-ir__node[data-type="code-block"] .vditor-ir__preview {
+  background: #1b1916;
 }
 
 .editor-mount .vditor-reset .hljs {
