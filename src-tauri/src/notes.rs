@@ -234,7 +234,10 @@ pub(crate) fn replace_file_atomically(
     if let Err(error) = write_result {
         drop(file);
         let _ = fs::remove_file(&temp_path);
-        return Err(format!("Could not write note \"{display}\": {error}"));
+        return Err(format!(
+            "Could not write note \"{display}\": {}",
+            describe_write_error(&error, &temp_path)
+        ));
     }
     drop(file);
 
@@ -247,6 +250,28 @@ pub(crate) fn replace_file_atomically(
 
     fs::metadata(target)
         .map_err(|error| format!("Note \"{display}\" was saved but could not be verified: {error}"))
+}
+
+/// Explain a failed temporary-file write in terms a user can act on.
+///
+/// Windows reports `ERROR_INVALID_PARAMETER` (os error 87) from `CreateFileW`
+/// when the path is malformed, which previously surfaced as a bare
+/// "参数错误 (os error 87)" with no hint about which path was rejected.
+fn describe_write_error(error: &std::io::Error, temp_path: &Path) -> String {
+    let mut message = format!("{error} (temporary file \"{}\")", temp_path.display());
+    if is_windows_invalid_parameter(error) {
+        message.push_str(
+            "; the folder rejected the file path as malformed, so check that the \
+             library folder still exists and is writable",
+        );
+    }
+    message
+}
+
+/// Whether `error` is Windows `ERROR_INVALID_PARAMETER`.
+fn is_windows_invalid_parameter(error: &std::io::Error) -> bool {
+    // Windows error codes are stable across languages; the message is localized.
+    87 == error.raw_os_error().unwrap_or(0)
 }
 
 /// A unique hidden name in the note's own directory. It starts with a dot so a

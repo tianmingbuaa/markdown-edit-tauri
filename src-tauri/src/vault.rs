@@ -461,6 +461,26 @@ mod tests {
         assert!(opened.scan.notes.is_empty());
     }
 
+    /// Windows enumerators hand out verbatim roots such as `\\?\D:\test`. Creating
+    /// an empty library through one must write the marker instead of failing with
+    /// `ERROR_INVALID_PARAMETER` (os error 87) from a doubled `\\?\?\D:\...` path.
+    #[cfg(windows)]
+    #[test]
+    fn create_and_unlock_through_a_verbatim_root() {
+        let dir = TestDir::new("vault-verbatim");
+        let ordinary = fs::canonicalize(dir.path()).unwrap();
+        let verbatim = std::path::PathBuf::from(r"\\?\").join(ordinary.as_os_str());
+
+        create(&verbatim, pw("pw")).unwrap();
+        assert!(ordinary.join(MARKER_FILE).is_file());
+        assert_eq!(inspect(&verbatim).unwrap().kind, VaultKind::Ready);
+
+        // The verbatim and ordinary spellings address the same library.
+        let opened = unlock(&ordinary, pw("pw")).unwrap();
+        assert!(opened.scan.notes.is_empty());
+        assert_eq!(opened.workspace.root, ordinary);
+    }
+
     #[test]
     fn unlock_rejects_wrong_password_and_accepts_the_right_one() {
         let dir = TestDir::new("vault-unlock");

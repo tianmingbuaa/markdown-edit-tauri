@@ -4,6 +4,7 @@
 //! Everything in this module treats that input as untrusted.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Markdown extensions accepted by the app, compared case-insensitively.
@@ -308,13 +309,13 @@ pub fn verify_workspace_dir(path: &Path) -> Result<PathBuf, String> {
     if !metadata.is_dir() {
         return Err(format!("Workspace path \"{display}\" is not a folder."));
     }
-    fs::canonicalize(path)
+    canonicalize(path)
         .map_err(|error| format!("Workspace folder \"{display}\" could not be resolved: {error}"))
 }
 
 /// Canonicalize an already-trusted workspace root and verify it is a folder.
 pub fn canonical_workspace_root(root: &Path) -> Result<PathBuf, String> {
-    let canonical = fs::canonicalize(root).map_err(|error| {
+    let canonical = canonicalize(root).map_err(|error| {
         format!(
             "Workspace folder \"{}\" is not accessible: {error}",
             root.display()
@@ -327,6 +328,110 @@ pub fn canonical_workspace_root(root: &Path) -> Result<PathBuf, String> {
         ));
     }
     Ok(canonical)
+}
+
+/// Canonicalize a path without ever treating the verbatim prefix as part of the
+/// input path.
+///
+/// Windows directory enumerators (`CreateDirectoryW`, `GetFullPathNameW`) return
+/// verbatim paths such as `\\?\D:\test`. Rust keeps that prefix in the returned
+/// `PathBuf`, because the verbatim prefix cannot be reconstructed from a lossy
+/// path losslessly. If the `\\?\` prefix arrives back at [`fs::canonicalize`],
+/// std expands it *as a relative path* relative to the current directory: it
+/// asks `GetFullPathNameW` to resolve `\\?\D:\test`, receives back
+/// `\\?\D:\test` with the prefix duplicated to `\\?\?\D:\test`, and every later
+/// `CreateFileW` on that path fails with `ERROR_INVALID_PARAMETER` (os error 87).
+/// This happens on every Windows folder, including short ones such as `D:\test`.
+///
+/// Converting to an ordinary path first lets std expand a relative root
+/// normally, then the verbatim prefix is stripped again. Only `\\?\C:\...`
+/// (verbatim disk) is simplified: it is equivalent to `C:\...` when no component
+/// needs verbatim-only semantics (long names, reserved device names, trailing
+/// dots), and those cases keep the prefix so the path stays unambiguous.
+fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+    let canonical = fs::canonicalize(path)?;
+    Ok(simplify_verbatim(&canonical).unwrap_or(canonical))
+}
+
+/// Return the ordinary (non-verbatim) form of a canonical path, or `None` when
+/// the path must stay verbatim to remain unambiguous.
+fn simplify_verbatim(canonical: &Path) -> Option<PathBuf> {
+    if !is_simplifiable_verbatim(canonical) {
+        return None;
+    }
+    let stripped: &Path = canonical.to_str()?.get(4..)?.as_ref();
+    // A stripped path is only safe when it is a plain absolute disk path whose
+    // every component round-trips through the Win32 path parser unchanged.
+    if !stripped.is_absolute() {
+        return None;
+    }
+    let ordinary = stripped
+        .components()
+        .try_fold(PathBuf::new(), |mut acc, component| {
+            match component {
+                std::path::Component::Prefix(prefix)
+                    if matches!(prefix.kind(), std::path::Prefix::Disk(_)) => {}
+                std::path::Component::RootDir => {}
+                std::path::Component::Normal(name)
+                    if is_verbatim_safe_component(name.to_str()?) =>
+                {
+                    acc.push(name);
+                }
+                _ => return None,
+            }
+            Some(acc)
+        })?;
+    Some(ordinary)
+}
+
+/// Whether `path` starts with the `\\?\` verbatim prefix.
+fn is_simplifiable_verbatim(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(prefix))
+                if matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_))
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        // Non-Windows platforms never produce verbatim prefixes; there is nothing
+        // to simplify and std's `Prefix` has no disk variants to inspect.
+        let _ = path;
+        false
+    }
+}
+
+/// Whether a path component is equivalent in verbatim and ordinary form.
+///
+/// Verbatim paths skip the Win32 legacy translations (short names, trailing
+/// space/dot trimming, reserved device names, alternate data streams), so
+/// components relying on any of them must keep their prefix.
+fn is_verbatim_safe_component(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    if name.contains(':') {
+        return false;
+    }
+    if name.ends_with(' ') || name.ends_with('.') {
+        return false;
+    }
+    if name.chars().any(|c| (c as u32) < 32) {
+        return false;
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    let trimmed = name.trim_end_matches([' ', '.']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    !WINDOWS_RESERVED_NAMES
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
 }
 
 /// A note path that has passed validation and descendant checks.
@@ -599,5 +704,101 @@ mod tests {
         assert_eq!(join_relative("a/b", "c"), "a/b/c");
         assert_eq!(describe_folder(""), "the workspace root");
         assert_eq!(describe_folder("notes"), "\"notes\"");
+    }
+
+    #[test]
+    fn canonicalize_returns_paths_whose_prefix_is_not_doubled() {
+        let workspace = TestDir::new("canonical");
+        workspace.write("notes/inside.md", "inside");
+        let root = canonicalize(workspace.path()).unwrap();
+
+        // The canonical form must be usable as a path: canonicalizing it again
+        // must be a no-op. On Windows this is what fails when the `\\?\` prefix
+        // leaks back into `fs::canonicalize` and gets expanded as a relative path
+        // into `\\?\?\D:\...`.
+        assert_eq!(canonicalize(&root).unwrap(), root);
+        assert_eq!(canonical_workspace_root(workspace.path()).unwrap(), root);
+
+        // A root that already carries a verbatim prefix must normalize the same way
+        // as an ordinary one, so `\\?\D:\test` and `D:\test` are the same vault.
+        #[cfg(windows)]
+        {
+            let verbatim = PathBuf::from(r"\\?\").join(root.as_os_str());
+            assert_eq!(canonicalize(&verbatim).unwrap(), root);
+            assert_eq!(canonical_workspace_root(&verbatim).unwrap(), root);
+
+            let normalized: String = root.to_string_lossy().into_owned();
+            assert!(
+                !normalized.starts_with(r"\\?\"),
+                "canonical workspace roots must be ordinary paths: {normalized}"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let normalized = root.to_string_lossy();
+            assert!(!normalized.contains(r"\\?\\?"), "{normalized}");
+        }
+    }
+
+    #[test]
+    fn verbatim_paths_do_not_bypass_the_workspace_descendant_check() {
+        let workspace = TestDir::new("verbatim-descendant");
+        workspace.write("inside.md", "inside");
+
+        let root = canonicalize(workspace.path()).unwrap();
+
+        // Only Windows gives `\\?\D:\...` absolute-path meaning. There, joining it
+        // must not replace the root, because a root-carrying candidate would let a
+        // crafted name resolve outside the workspace past the `starts_with` check.
+        // On Unix it is an ordinary relative file name with nothing to escape.
+        #[cfg(windows)]
+        {
+            let candidate = Path::new(r"\\?\D:\outside.md");
+            assert!(candidate.is_absolute());
+            assert!(!root.join(candidate).starts_with(&root));
+
+            // A verbatim-prefixed *relative* operand joins as one extra segment
+            // instead of silently replacing the root.
+            let escaped: PathBuf = root.join(r"\\?\D:\outside\..\outside.md");
+            assert_eq!(escaped.components().count(), root.components().count() + 1);
+            assert!(escaped.starts_with(&root));
+        }
+        #[cfg(not(windows))]
+        {
+            // The backslash-led literal is deliberate: on Unix it is a regular
+            // relative name, so there is no separator semantics to trigger.
+            #[allow(clippy::join_absolute_paths)]
+            let joined = root.join(r"\\?\D:\outside.md");
+            assert!(joined.starts_with(&root));
+            assert_eq!(joined.components().count(), root.components().count() + 1);
+        }
+    }
+
+    #[test]
+    fn verbatim_components_that_change_meaning_are_not_simplified() {
+        // Restrictive only: these namespaces must never be reduced to ordinary
+        // Win32 paths, because the Win32 parser would reinterpret them.
+        for name in [
+            "CON",
+            "con.txt",
+            "NUL",
+            "COM1",
+            "trailing.",
+            "trailing ",
+            "stream:ads",
+            "a:b",
+            "",
+        ] {
+            assert!(
+                !is_verbatim_safe_component(name),
+                "expected {name:?} to keep its verbatim prefix"
+            );
+        }
+        for name in ["notes", "test", "a.b.md", "folder with space", "日本語"] {
+            assert!(
+                is_verbatim_safe_component(name),
+                "expected {name:?} to be safely simplifiable"
+            );
+        }
     }
 }
