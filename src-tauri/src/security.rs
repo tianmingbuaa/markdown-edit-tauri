@@ -377,22 +377,29 @@ fn simplify_verbatim(canonical: &Path) -> Option<PathBuf> {
     if !stripped.is_absolute() {
         return None;
     }
-    let ordinary = stripped
-        .components()
-        .try_fold(PathBuf::new(), |mut acc, component| {
-            match component {
-                std::path::Component::Prefix(prefix)
-                    if matches!(prefix.kind(), std::path::Prefix::Disk(_)) => {}
-                std::path::Component::RootDir => {}
-                std::path::Component::Normal(name)
-                    if is_verbatim_safe_component(name.to_str()?) =>
-                {
-                    acc.push(name);
-                }
-                _ => return None,
+    // Rebuild the path from its components. The drive prefix and root directory
+    // must be kept: pushing them onto an empty buffer is what makes the result
+    // absolute again. Dropping them would turn `D:\test` into the relative
+    // `test`, which the rest of the app then resolves against the CWD.
+    let mut ordinary = PathBuf::new();
+    for component in stripped.components() {
+        match component {
+            std::path::Component::Prefix(prefix)
+                if matches!(prefix.kind(), std::path::Prefix::Disk(_)) =>
+            {
+                ordinary.push(component.as_os_str());
             }
-            Some(acc)
-        })?;
+            std::path::Component::RootDir => ordinary.push(std::path::MAIN_SEPARATOR.to_string()),
+            std::path::Component::Normal(name) if is_verbatim_safe_component(name.to_str()?) => {
+                ordinary.push(name);
+            }
+            _ => return None,
+        }
+    }
+    // Guard against a rebuild that silently lost its root.
+    if !ordinary.is_absolute() {
+        return None;
+    }
     Some(ordinary)
 }
 
@@ -799,6 +806,35 @@ mod tests {
             let joined = root.join(r"\\?\D:\outside.md");
             assert!(joined.starts_with(&root));
             assert_eq!(joined.components().count(), root.components().count() + 1);
+        }
+    }
+
+    #[test]
+    fn simplified_verbatim_paths_keep_their_drive_and_root() {
+        // Regression: the rebuild used to drop the `Prefix` and `RootDir`
+        // components, turning `\\?\D:\test` into the relative `test`. A relative
+        // result made the app inspect an unrelated folder under the CWD.
+        let canonical = Path::new(r"\\?\D:\test");
+
+        let simplified = simplify_verbatim(canonical);
+
+        // Only assert the shape that the Windows-only branch can produce; the
+        // helper deliberately returns `None` elsewhere.
+        if let Some(path) = simplified {
+            assert!(path.is_absolute(), "lost its root: {}", path.display());
+            let components: Vec<_> = path.components().collect();
+            assert_eq!(components.len(), 2, "{}", path.display());
+            assert!(matches!(
+                components[0],
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            ));
+        }
+
+        // The unconditional invariant: simplification never yields a path that
+        // differs from its input by losing the leading root.
+        let paired = Path::new(r"\\?\C:\Users\note");
+        if let Some(path) = simplify_verbatim(paired) {
+            assert!(path.is_absolute(), "lost its root: {}", path.display());
         }
     }
 
